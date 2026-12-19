@@ -10,6 +10,11 @@ on:
         description: "Release tag name (e.g. v1.0.0)"
         required: true
         type: string
+      prerelease:
+        description: "Mark as prerelease"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -82,20 +87,28 @@ jobs:
           sha256sum EMTrader-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Determine release tag
-        id: tag
+      - name: Determine release tag and prerelease status
+        id: release_meta
         shell: bash
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             echo "tag_name=${{ github.event.inputs.tag }}" >> "$GITHUB_OUTPUT"
+            echo "prerelease=${{ github.event.inputs.prerelease }}" >> "$GITHUB_OUTPUT"
           else
             echo "tag_name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            # Automatically mark tags containing '-' (e.g., v1.0.0-beta.1) as prerelease
+            if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+              echo "prerelease=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "prerelease=false" >> "$GITHUB_OUTPUT"
+            fi
           fi
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ steps.tag.outputs.tag_name }}
+          tag_name: ${{ steps.release_meta.outputs.tag_name }}
+          prerelease: ${{ steps.release_meta.outputs.prerelease }}
           generate_release_notes: true
           files: |
             dist_all/EMTrader-*

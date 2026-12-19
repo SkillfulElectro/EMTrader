@@ -1,0 +1,65 @@
+name: Apply and Remove Patches
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "patches/*.patch"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apply-patches:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Apply sorted patch files and remove them
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          mapfile -t PATCHES < <(printf '%s\n' patches/*.patch | sort)
+
+          if [ "${#PATCHES[@]}" -eq 0 ]; then
+            echo "No patch files found in patches/. Exiting cleanly."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          APPLIED=()
+          for patch in "${PATCHES[@]}"; do
+            [ -f "$patch" ] || continue
+            echo "Applying $patch..."
+            if git apply --check "$patch"; then
+              git apply "$patch"
+            else
+              echo "Direct apply failed for $patch; falling back to --3way..."
+              git apply --3way "$patch"
+            fi
+            git rm -f "$patch"
+            APPLIED+=("$(basename "$patch")")
+          done
+
+          if [ "${#APPLIED[@]}" -eq 0 ]; then
+            echo "Nothing applied. Exiting cleanly."
+            exit 0
+          fi
+
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No staged changes after applying patches."
+            exit 0
+          fi
+
+          LIST=$(IFS=", "; echo "${APPLIED[*]}")
+          git commit -m "chore: apply and remove patches (${LIST})"
+          git push origin "HEAD:${GITHUB_REF_NAME}"

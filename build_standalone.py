@@ -38,6 +38,8 @@ def build() -> None:
         "--collect-submodules",
         "ccxt",
         "--hidden-import",
+        "_nicegui_worker",
+        "--hidden-import",
         "uvicorn.logging",
         "--hidden-import",
         "uvicorn.loops",

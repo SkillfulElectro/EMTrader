@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "emtrader"
+version = "1.0.0"
+description = "EMTrader — AI-Supervised Quantitative Trading Application"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "nicegui>=2.9.0",
+    "python-telegram-bot[rate-limiter]>=21.6",
+    "httpx>=0.27.0",
+    "websockets>=13.0",
+    "pydantic>=2.9.0",
+    "cryptography>=42.0.0",
+    "ccxt>=4.4.0",
+    "aiosqlite>=0.20.0",
+    "numpy>=1.26.0",
+    "pandas>=2.2.0",
+    "scipy>=1.13.0",
+    "statsmodels>=0.14.0",
+    "scikit-learn>=1.5.0",
+    "certifi>=2024.8.30",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "pyinstaller>=6.10.0",
+    "PyYAML>=6.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+pythonpath = ["."]

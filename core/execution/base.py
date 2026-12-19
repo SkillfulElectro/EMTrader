@@ -12,6 +12,21 @@ from core.models.signal import UnifiedSignal
 
 
 @dataclass
+class MarketPairInfo:
+    """Trading pair discovered live from an exchange API."""
+
+    symbol: str
+    base: str
+    quote: str
+    exchange: str
+    market_type: str = "spot"  # "spot", "margin", or "futures_perp"
+    active: bool = True
+    last_price: float | None = None
+    volume_24h: float | None = None
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
 class OrderResult:
     ok: bool
     order_id: str = ""

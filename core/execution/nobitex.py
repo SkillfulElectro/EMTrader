@@ -15,7 +15,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 
 from core.config_schema import NobitexAccountConfig
-from core.execution.base import ExecutionAdapter, OrderResult, PositionInfo, WalletBalance
+from core.execution.base import ExecutionAdapter, MarketPairInfo, OrderResult, PositionInfo, WalletBalance
 from core.models.signal import MarketType, SignalAction, UnifiedSignal
 from core.vault import SecretVault
 
@@ -254,6 +254,75 @@ class NobitexAdapter(ExecutionAdapter):
         raise last_err
 
     # ---- Public Market Data ----
+
+    def get_supported_timeframes(self) -> list[str]:
+        """Return timeframes supported by Nobitex UDF history endpoint."""
+        return list(UDF_RESOLUTION_MAP.keys())
+
+    async def fetch_available_pairs(self, include_margin: bool = True) -> list[MarketPairInfo]:
+        """Fetch live tradable pairs directly from Nobitex /market/stats (and optional /margin/markets/list)."""
+        res = await self.get_market_stats()
+        stats = res.get("stats") or {}
+        margin_keys: set[str] = set()
+        if include_margin:
+            try:
+                m_res = await self.list_margin_markets()
+                for m_sym in (m_res.get("markets") or {}).keys():
+                    margin_keys.add(str(m_sym).upper())
+            except Exception:
+                pass
+
+        out: list[MarketPairInfo] = []
+        for pair_key, info in stats.items():
+            if not isinstance(info, dict) or "-" not in str(pair_key):
+                continue
+            if info.get("isClosed") is True:
+                continue
+            src, dst = str(pair_key).lower().split("-", 1)
+            base = src.upper()
+            if dst == "usdt":
+                symbol = f"{base}/USDT"
+                quote = "USDT"
+                compact = f"{base}USDT"
+            elif dst in {"rls", "irt"}:
+                symbol = f"{base}IRT"
+                quote = "IRT"
+                compact = f"{base}IRT"
+            else:
+                symbol = f"{base}/{dst.upper()}"
+                quote = dst.upper()
+                compact = f"{base}{dst.upper()}"
+
+            latest_raw = info.get("latest")
+            try:
+                last_price = float(latest_raw) if latest_raw not in (None, "") else None
+            except (TypeError, ValueError):
+                last_price = None
+            if last_price is not None and dst == "rls" and self.config.display_rial_unit == "IRT":
+                last_price = rls_to_irt(last_price)
+
+            vol_raw = info.get("volumeSrc")
+            try:
+                vol_24h = float(vol_raw) if vol_raw not in (None, "") else None
+            except (TypeError, ValueError):
+                vol_24h = None
+
+            is_margin = compact in margin_keys
+            out.append(
+                MarketPairInfo(
+                    symbol=symbol,
+                    base=base,
+                    quote=quote,
+                    exchange=self.name,
+                    market_type=MarketType.MARGIN.value if is_margin else MarketType.SPOT.value,
+                    active=True,
+                    last_price=last_price,
+                    volume_24h=vol_24h,
+                    raw={"pair_key": pair_key, "margin_supported": is_margin},
+                )
+            )
+        out.sort(key=lambda item: item.symbol)
+        return out
 
     async def get_market_stats(self, src_currency: str | None = None, dst_currency: str | None = None) -> dict[str, Any]:
         params: dict[str, Any] = {}

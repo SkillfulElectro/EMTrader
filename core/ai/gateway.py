@@ -3,16 +3,37 @@
 from __future__ import annotations
 
 import json
+import os
 import time
+from datetime import datetime, timezone
 from typing import Any, Type, TypeVar
+from urllib.parse import quote
 
 import httpx
 from pydantic import BaseModel, Field
 
-from core.config_schema import AIProviderProfile
+from core.config_schema import AIProviderProfile, sanitize_secret_token
 from core.vault import SecretVault
 
 T = TypeVar("T", bound=BaseModel)
+
+AI_PROTOCOL_DEFAULTS: dict[str, dict[str, str]] = {
+    "openai_compat": {
+        "base_url": "https://api.openai.com/v1",
+        "auth_header_mode": "bearer",
+        "env_var_hint": "OPENAI_API_KEY",
+    },
+    "anthropic_compat": {
+        "base_url": "https://api.anthropic.com",
+        "auth_header_mode": "x_api_key",
+        "env_var_hint": "ANTHROPIC_API_KEY",
+    },
+    "gemini_compat": {
+        "base_url": "https://generativelanguage.googleapis.com/v1beta",
+        "auth_header_mode": "x_goog_api_key",
+        "env_var_hint": "GEMINI_API_KEY",
+    },
+}
 
 
 class ConnectionPingSchema(BaseModel):
@@ -29,6 +50,35 @@ class GatewayResponse(BaseModel):
     parsed: dict[str, Any] | None = None
     error: str | None = None
     schema_mode: str = "json_schema"
+
+
+class ModelInfo(BaseModel):
+    """Normalized metadata for a model discovered from an AI provider API."""
+
+    id: str
+    display_name: str = ""
+    provider: str = ""
+    description: str = ""
+    context_window: int | None = None
+    max_output_tokens: int | None = None
+    created: str | None = None
+    capabilities: list[str] = Field(default_factory=list)
+    raw: dict[str, Any] = Field(default_factory=dict)
+
+
+class ModelDiscoveryResult(BaseModel):
+    ok: bool
+    protocol: str
+    models: list[ModelInfo] = Field(default_factory=list)
+    latency_ms: float = 0.0
+    error: str | None = None
+
+
+def redact_secret(text: str, token: str) -> str:
+    """Prevent accidental API token leakage in error messages or logs."""
+    if not text or not token:
+        return text
+    return text.replace(token, "[REDACTED]")
 
 
 def build_lcd_json_schema(model_cls: Type[BaseModel]) -> dict[str, Any]:
@@ -93,6 +143,156 @@ def build_lcd_json_schema(model_cls: Type[BaseModel]) -> dict[str, Any]:
     return _clean(raw)
 
 
+def _build_auth_headers(profile: AIProviderProfile, token: str) -> dict[str, str]:
+    """Construct protocol-compliant auth headers sending strictly ONE auth header."""
+    if profile.protocol == "openai_compat":
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        return headers
+
+    if profile.protocol == "anthropic_compat":
+        headers = {
+            "Content-Type": "application/json",
+            "anthropic-version": profile.anthropic_version or "2026-10-21",
+        }
+        if token:
+            if profile.auth_header_mode == "x_api_key":
+                headers["x-api-key"] = token
+            else:
+                headers["Authorization"] = f"Bearer {token}"
+        return headers
+
+    if profile.protocol == "gemini_compat":
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["x-goog-api-key"] = token
+        return headers
+
+    raise ValueError(f"Unsupported AI protocol: {profile.protocol}")
+
+
+def build_models_list_request(profile: AIProviderProfile, token: str) -> tuple[str, dict[str, str]]:
+    """Build `(url, headers)` for listing available models from the provider API."""
+    base = profile.base_url.rstrip("/")
+    headers = _build_auth_headers(profile, token)
+
+    if profile.protocol == "openai_compat":
+        return f"{base}/models", headers
+    if profile.protocol == "anthropic_compat":
+        url = f"{base}/models" if base.endswith("/v1") else f"{base}/v1/models"
+        return url, headers
+    if profile.protocol == "gemini_compat":
+        return f"{base}/models", headers
+    raise ValueError(f"Unsupported AI protocol: {profile.protocol}")
+
+
+def build_model_info_request(profile: AIProviderProfile, model_id: str, token: str) -> tuple[str, dict[str, str]]:
+    """Build `(url, headers)` for fetching detailed metadata for a single model ID."""
+    base = profile.base_url.rstrip("/")
+    headers = _build_auth_headers(profile, token)
+    clean_id = (model_id or "").strip()
+    if clean_id.startswith("models/"):
+        clean_id = clean_id[len("models/") :]
+    encoded_id = quote(clean_id, safe=":-._/")
+
+    if profile.protocol == "openai_compat":
+        return f"{base}/models/{encoded_id}", headers
+    if profile.protocol == "anthropic_compat":
+        url = f"{base}/models/{encoded_id}" if base.endswith("/v1") else f"{base}/v1/models/{encoded_id}"
+        return url, headers
+    if profile.protocol == "gemini_compat":
+        return f"{base}/models/{encoded_id}", headers
+    raise ValueError(f"Unsupported AI protocol: {profile.protocol}")
+
+
+def _to_int_or_none(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _format_created(val: Any) -> str | None:
+    if val is None:
+        return None
+    if isinstance(val, (int, float)) and val > 0:
+        try:
+            return datetime.fromtimestamp(float(val), tz=timezone.utc).strftime("%Y-%m-%d")
+        except (OverflowError, OSError, ValueError):
+            return str(val)
+    text = str(val).strip()
+    return text or None
+
+
+def _parse_model_item(protocol: str, item: dict[str, Any]) -> ModelInfo:
+    """Normalize an OpenAI-, Anthropic-, or Gemini-compatible model object into ModelInfo."""
+    if protocol == "gemini_compat":
+        raw_name = str(item.get("name") or item.get("id") or "").strip()
+        model_id = raw_name[len("models/") :] if raw_name.startswith("models/") else raw_name
+        methods = item.get("supportedGenerationMethods") or []
+        caps = [str(m) for m in methods if isinstance(m, str)]
+        return ModelInfo(
+            id=model_id,
+            display_name=str(item.get("displayName") or model_id),
+            provider="google",
+            description=str(item.get("description") or ""),
+            context_window=_to_int_or_none(item.get("inputTokenLimit")),
+            max_output_tokens=_to_int_or_none(item.get("outputTokenLimit")),
+            created=_format_created(item.get("version")),
+            capabilities=caps,
+            raw=item,
+        )
+
+    if protocol == "anthropic_compat":
+        model_id = str(item.get("id") or "").strip()
+        return ModelInfo(
+            id=model_id,
+            display_name=str(item.get("display_name") or model_id),
+            provider="anthropic",
+            description=str(item.get("description") or ""),
+            context_window=_to_int_or_none(item.get("max_input_tokens") or item.get("context_window")),
+            max_output_tokens=_to_int_or_none(item.get("max_tokens") or item.get("max_output_tokens")),
+            created=_format_created(item.get("created_at") or item.get("created")),
+            capabilities=[str(c) for c in (item.get("capabilities") or []) if isinstance(c, str)],
+            raw=item,
+        )
+
+    # openai_compat (OpenAI, OpenRouter, Groq, Together, DeepSeek, Ollama, vLLM, etc.)
+    model_id = str(item.get("id") or "").strip()
+    top_provider = item.get("top_provider") if isinstance(item.get("top_provider"), dict) else {}
+    context_window = _to_int_or_none(
+        item.get("context_length")
+        or item.get("context_window")
+        or item.get("max_context_length")
+        or top_provider.get("context_length")
+    )
+    max_output = _to_int_or_none(
+        item.get("max_output_tokens")
+        or item.get("max_completion_tokens")
+        or top_provider.get("max_completion_tokens")
+    )
+    caps: list[str] = []
+    if isinstance(item.get("supported_parameters"), list):
+        caps.extend(str(c) for c in item["supported_parameters"][:8] if isinstance(c, str))
+    elif isinstance(item.get("capabilities"), list):
+        caps.extend(str(c) for c in item["capabilities"][:8] if isinstance(c, str))
+
+    return ModelInfo(
+        id=model_id,
+        display_name=str(item.get("name") or item.get("display_name") or model_id),
+        provider=str(item.get("owned_by") or "openai_compat"),
+        description=str(item.get("description") or ""),
+        context_window=context_window,
+        max_output_tokens=max_output,
+        created=_format_created(item.get("created")),
+        capabilities=caps,
+        raw=item,
+    )
+
+
 def build_provider_request(
     profile: AIProviderProfile,
     token: str,
@@ -138,7 +338,7 @@ def build_provider_request(
         return url, headers, body, schema_mode
 
     if profile.protocol == "anthropic_compat":
-        url = f"{base}/v1/messages"
+        url = f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages"
         headers = {
             "Content-Type": "application/json",
             "anthropic-version": profile.anthropic_version or "2026-10-21",
@@ -172,7 +372,8 @@ def build_provider_request(
         return url, headers, body, schema_mode
 
     if profile.protocol == "gemini_compat":
-        url = f"{base}/models/{profile.model}:generateContent"
+        clean_model = profile.model[len("models/") :] if profile.model.startswith("models/") else profile.model
+        url = f"{base}/models/{clean_model}:generateContent"
         headers = {
             "x-goog-api-key": token,
             "Content-Type": "application/json",
@@ -226,10 +427,94 @@ class AIGateway:
 
     def _resolve_token(self, profile: AIProviderProfile, explicit_token: str | None = None) -> str:
         if explicit_token:
-            return explicit_token
+            return sanitize_secret_token(explicit_token)
+        if profile.secret_source == "env" and profile.secret_env_var:
+            return sanitize_secret_token(os.environ.get(profile.secret_env_var, ""))
         if self.vault is not None and self.vault.is_unlocked and profile.secret_key:
-            return self.vault.get_secret(profile.secret_key, "") or ""
+            return sanitize_secret_token(self.vault.get_secret(profile.secret_key, "") or "")
         return ""
+
+    async def list_models(
+        self,
+        profile: AIProviderProfile,
+        explicit_token: str | None = None,
+    ) -> ModelDiscoveryResult:
+        """Fetch available models and metadata from the configured provider API."""
+        token = self._resolve_token(profile, explicit_token=explicit_token)
+        url, headers = build_models_list_request(profile, token)
+        t0 = time.perf_counter()
+        try:
+            async with httpx.AsyncClient(timeout=profile.timeout_seconds, transport=self._transport) as client:
+                resp = await client.get(url, headers=headers)
+            latency_ms = (time.perf_counter() - t0) * 1000.0
+            if resp.status_code >= 400:
+                return ModelDiscoveryResult(
+                    ok=False,
+                    protocol=profile.protocol,
+                    latency_ms=latency_ms,
+                    error=redact_secret(f"HTTP {resp.status_code}: {resp.text[:300]}", token),
+                )
+            payload = resp.json()
+            raw_items: list[Any]
+            if profile.protocol == "gemini_compat":
+                raw_items = payload.get("models", []) if isinstance(payload, dict) else []
+            elif isinstance(payload, dict):
+                raw_items = payload.get("data", payload.get("models", []))
+            elif isinstance(payload, list):
+                raw_items = payload
+            else:
+                raw_items = []
+
+            models = [
+                _parse_model_item(profile.protocol, item)
+                for item in raw_items
+                if isinstance(item, dict) and (item.get("id") or item.get("name"))
+            ]
+            models.sort(key=lambda m: m.id.lower())
+            return ModelDiscoveryResult(
+                ok=True,
+                protocol=profile.protocol,
+                models=models,
+                latency_ms=latency_ms,
+            )
+        except Exception as exc:
+            latency_ms = (time.perf_counter() - t0) * 1000.0
+            return ModelDiscoveryResult(
+                ok=False,
+                protocol=profile.protocol,
+                latency_ms=latency_ms,
+                error=redact_secret(str(exc), token),
+            )
+
+    async def get_model_info(
+        self,
+        profile: AIProviderProfile,
+        model_id: str | None = None,
+        explicit_token: str | None = None,
+    ) -> tuple[ModelInfo | None, str | None]:
+        """Fetch detailed metadata for a specific model ID, with fallback to list_models."""
+        target_id = (model_id or profile.model or "").strip()
+        if not target_id:
+            return None, "Model ID is required."
+        token = self._resolve_token(profile, explicit_token=explicit_token)
+        url, headers = build_model_info_request(profile, target_id, token)
+        try:
+            async with httpx.AsyncClient(timeout=profile.timeout_seconds, transport=self._transport) as client:
+                resp = await client.get(url, headers=headers)
+            if resp.status_code < 400:
+                payload = resp.json()
+                if isinstance(payload, dict) and (payload.get("id") or payload.get("name")):
+                    return _parse_model_item(profile.protocol, payload), None
+            # Some OpenAI-compatible gateways only implement /models (list) and not /models/{id}
+            listed = await self.list_models(profile, explicit_token=explicit_token)
+            if listed.ok:
+                clean_target = target_id[len("models/") :] if target_id.startswith("models/") else target_id
+                for m in listed.models:
+                    if m.id == clean_target:
+                        return m, None
+            return None, redact_secret(f"HTTP {resp.status_code}: {resp.text[:300]}", token)
+        except Exception as exc:
+            return None, redact_secret(str(exc), token)
 
     async def complete_structured(
         self,
@@ -263,7 +548,7 @@ class AIGateway:
                     protocol=profile.protocol,
                     model=profile.model,
                     latency_ms=latency_ms,
-                    error=f"HTTP {resp.status_code}: {resp.text[:300]}",
+                    error=redact_secret(f"HTTP {resp.status_code}: {resp.text[:300]}", token),
                     schema_mode=schema_mode,
                 )
             payload = resp.json()
@@ -288,7 +573,7 @@ class AIGateway:
                 protocol=profile.protocol,
                 model=profile.model,
                 latency_ms=latency_ms,
-                error=str(exc),
+                error=redact_secret(str(exc), token),
                 schema_mode=schema_mode,
             )
 

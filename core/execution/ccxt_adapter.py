@@ -8,7 +8,8 @@ import ccxt.async_support as ccxt_async
 import pandas as pd
 
 from core.config_schema import CCXTAccountConfig
-from core.execution.base import ExecutionAdapter, OrderResult, PositionInfo, WalletBalance
+from core.data.mtf_router import TIMEFRAME_SECONDS
+from core.execution.base import ExecutionAdapter, MarketPairInfo, OrderResult, PositionInfo, WalletBalance
 from core.models.signal import MarketType, SignalAction, UnifiedSignal
 from core.vault import SecretVault
 
@@ -59,6 +60,51 @@ class CCXTAdapter(ExecutionAdapter):
         if self._client is not None:
             await self._client.close()
             self._client = None
+
+    async def fetch_available_pairs(self, active_only: bool = True) -> list[MarketPairInfo]:
+        """Fetch live tradable markets directly from the CCXT exchange API."""
+        client = await self._get_client()
+        markets = await client.load_markets()
+        out: list[MarketPairInfo] = []
+        for symbol, m in (markets or {}).items():
+            if not isinstance(m, dict):
+                continue
+            is_active = bool(m.get("active", True))
+            if active_only and not is_active:
+                continue
+            if m.get("swap") or m.get("future"):
+                mtype = MarketType.FUTURES_PERP.value
+            elif m.get("margin"):
+                mtype = MarketType.MARGIN.value
+            else:
+                mtype = MarketType.SPOT.value
+            out.append(
+                MarketPairInfo(
+                    symbol=str(m.get("symbol") or symbol),
+                    base=str(m.get("base") or "").upper(),
+                    quote=str(m.get("quote") or "").upper(),
+                    exchange=self.name,
+                    market_type=mtype,
+                    active=is_active,
+                    raw={
+                        "id": m.get("id"),
+                        "spot": bool(m.get("spot", False)),
+                        "margin": bool(m.get("margin", False)),
+                        "swap": bool(m.get("swap", False)),
+                        "future": bool(m.get("future", False)),
+                    },
+                )
+            )
+        out.sort(key=lambda item: item.symbol)
+        return out
+
+    async def fetch_supported_timeframes(self) -> list[str]:
+        """Return timeframes supported by this CCXT exchange API."""
+        client = await self._get_client()
+        tfs = getattr(client, "timeframes", None)
+        if isinstance(tfs, dict) and tfs:
+            return list(tfs.keys())
+        return list(TIMEFRAME_SECONDS.keys())
 
     async def fetch_ohlcv(self, symbol: str, timeframe: str, limit: int = 100) -> pd.DataFrame:
         client = await self._get_client()

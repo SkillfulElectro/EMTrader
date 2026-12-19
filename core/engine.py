@@ -19,6 +19,8 @@ from core.config_schema import (
     HardSafetyConfig,
     LocalSettings,
     StrategyConfig,
+    TimeframeConfig,
+    TradingPairSelection,
     load_safety,
     load_settings,
     load_strategy,
@@ -28,6 +30,8 @@ from core.config_schema import (
 )
 from core.data.mtf_router import MTFRouter
 from core.database import Database
+from core.execution.base import MarketPairInfo
+from core.execution.ccxt_adapter import CCXTAdapter
 from core.execution.nobitex import NobitexAdapter
 from core.execution.paper_broker import PaperBroker
 from core.models.signal import (
@@ -86,6 +90,7 @@ class EMTraderEngine:
             },
         )
         self.nobitex = NobitexAdapter(config=self.settings.nobitex, vault=self.vault)
+        self._ccxt_adapters: dict[str, CCXTAdapter] = {}
         self.telegram = TelegramHub(config=self.settings.telegram, vault=self.vault)
 
         self._started: bool = False
@@ -111,6 +116,12 @@ class EMTraderEngine:
         self._started = True
 
     async def shutdown(self) -> None:
+        for adapter in list(self._ccxt_adapters.values()):
+            try:
+                await adapter.close()
+            except Exception:
+                pass
+        self._ccxt_adapters.clear()
         await self.telegram.stop()
         await self.db.close()
         self._started = False
@@ -126,6 +137,80 @@ class EMTraderEngine:
         save_safety(self.safety, get_safety_path(self.data_dir))
         self.firewall.safety = self.safety
         self.nobitex.config = self.settings.nobitex
+
+    def delete_ai_profile(self, profile_id: str) -> bool:
+        """Delete an AI profile, clear dangling role assignments, and purge its vault secret."""
+        prof = self.settings.ai_profiles.pop(profile_id, None)
+        if prof is None:
+            return False
+        if prof.secret_key and self.vault.is_unlocked:
+            self.vault.delete_secret(prof.secret_key)
+        for role, assigned in list(self.settings.ai_role_assignments.items()):
+            if assigned == profile_id:
+                self.settings.ai_role_assignments[role] = ""
+        self.save_all_configs()
+        return True
+
+    def get_ccxt_adapter(self, account_id: str) -> CCXTAdapter:
+        cfg = self.settings.ccxt_accounts.get(account_id)
+        if cfg is None:
+            raise ValueError(f"Unknown CCXT account_id: {account_id}")
+        adapter = self._ccxt_adapters.get(account_id)
+        if adapter is None:
+            adapter = CCXTAdapter(config=cfg, vault=self.vault)
+            self._ccxt_adapters[account_id] = adapter
+        else:
+            adapter.config = cfg
+        return adapter
+
+    def list_exchange_sources(self) -> list[tuple[str, str]]:
+        """Return selectable exchange API sources for fetching pairs & OHLCV data."""
+        sources: list[tuple[str, str]] = [
+            ("nobitex", f"Nobitex ({self.settings.nobitex.environment})"),
+        ]
+        for aid, cfg in sorted(self.settings.ccxt_accounts.items()):
+            sources.append((f"ccxt:{aid}", f"CCXT: {aid} ({cfg.exchange_id}/{cfg.default_type})"))
+        return sources
+
+    async def fetch_exchange_pairs(self, source: str) -> tuple[list[MarketPairInfo], list[str]]:
+        """Fetch live tradable pairs and supported timeframes directly from the chosen exchange API."""
+        if source == "nobitex":
+            pairs = await self.nobitex.fetch_available_pairs(include_margin=True)
+            timeframes = self.nobitex.get_supported_timeframes()
+            return pairs, timeframes
+        if source.startswith("ccxt:"):
+            aid = source.split(":", 1)[1]
+            adapter = self.get_ccxt_adapter(aid)
+            pairs = await adapter.fetch_available_pairs(active_only=True)
+            timeframes = await adapter.fetch_supported_timeframes()
+            return pairs, timeframes
+        raise ValueError(f"Unsupported exchange source: {source}")
+
+    def get_active_pairs(self) -> list[TradingPairSelection]:
+        """Return user-configured active API pairs (never falls back to hardcoded defaults)."""
+        return [p for p in self.settings.active_pairs if p.enabled]
+
+    def resolve_pair_timeframes(self, pair: TradingPairSelection) -> TimeframeConfig:
+        """Resolve effective Regime/Setup/Entry timeframes for a configured trading pair."""
+        base_tf = self.settings.active_timeframes
+        return TimeframeConfig(
+            regime=(pair.regime_tf or base_tf.regime or self.strategy.defaults.timeframes.regime).strip(),
+            setup=(pair.setup_tf or base_tf.setup or self.strategy.defaults.timeframes.setup).strip(),
+            entry=(pair.entry_tf or base_tf.entry or self.strategy.defaults.timeframes.entry).strip(),
+            regime_lookback=base_tf.regime_lookback,
+            setup_lookback=base_tf.setup_lookback,
+            entry_lookback=base_tf.entry_lookback,
+        )
+
+    async def fetch_pair_ohlcv(self, pair: TradingPairSelection, timeframe: str, limit: int = 120) -> pd.DataFrame:
+        """Fetch real OHLCV candles for a pair from its configured exchange API."""
+        if pair.source == "nobitex":
+            return await self.nobitex.fetch_ohlcv(pair.symbol, timeframe=timeframe, limit=limit)
+        if pair.source.startswith("ccxt:"):
+            aid = pair.source.split(":", 1)[1]
+            adapter = self.get_ccxt_adapter(aid)
+            return await adapter.fetch_ohlcv(pair.symbol, timeframe=timeframe, limit=limit)
+        raise ValueError(f"Unsupported pair source: {pair.source}")
 
     async def trigger_kill_switch(self, active: bool) -> None:
         self.safety.emergency_kill_switch = active
@@ -162,18 +247,22 @@ class EMTraderEngine:
         df_entry: pd.DataFrame,
         df_setup: pd.DataFrame | None = None,
         df_regime: pd.DataFrame | None = None,
+        timeframes: TimeframeConfig | None = None,
+        market_type_override: str | None = None,
     ) -> dict[str, Any]:
         """Run one full MTF -> Quant -> AI Supervisor -> Hard Risk Firewall -> Execution pass."""
         if not self.is_trading_active:
             return {"executed": False, "reason": "Trading paused (vault locked or kill switch active)."}
 
         tier = self.strategy.resolve_symbol(symbol)
-        self.mtf_router.update_candles(symbol, tier.timeframes.entry, df_entry)
-        self.mtf_router.update_candles(symbol, tier.timeframes.setup, df_setup if df_setup is not None else df_entry)
-        self.mtf_router.update_candles(symbol, tier.timeframes.regime, df_regime if df_regime is not None else df_entry)
+        eff_tf = timeframes or tier.timeframes
+        self.mtf_router.update_candles(symbol, eff_tf.entry, df_entry)
+        self.mtf_router.update_candles(symbol, eff_tf.setup, df_setup if df_setup is not None else df_entry)
+        self.mtf_router.update_candles(symbol, eff_tf.regime, df_regime if df_regime is not None else df_entry)
 
-        entry_norm = self.mtf_router.get_frame(symbol, tier.timeframes.entry)
-        assert entry_norm is not None and not entry_norm.empty
+        entry_norm = self.mtf_router.get_frame(symbol, eff_tf.entry)
+        if entry_norm is None or entry_norm.empty:
+            return {"executed": False, "symbol": symbol, "reason": f"No candle data available for {symbol} ({eff_tf.entry})."}
 
         close_series = entry_norm["close"]
         last_price = float(close_series.iloc[-1])
@@ -195,7 +284,7 @@ class EMTraderEngine:
             + w["regime_alignment"] * (ts_res.signal if regime_res.regime == "calm_trend" else mean_rev)
         )
 
-        mtype = MarketType(tier.execution.default_market_type)
+        mtype = MarketType(market_type_override or tier.execution.default_market_type)
         if composite >= tier.quant.entry_threshold:
             action = SignalAction.BUY_SPOT if mtype == MarketType.SPOT else SignalAction.OPEN_LONG
             sl = last_price * (1.0 - tier.quant.triple_barrier_sl_mult * atr_pct)
@@ -254,9 +343,9 @@ class EMTraderEngine:
                 else None
             ),
             context=SignalContext(
-                regime_tf=tier.timeframes.regime,
-                setup_tf=tier.timeframes.setup,
-                entry_tf=tier.timeframes.entry,
+                regime_tf=eff_tf.regime,
+                setup_tf=eff_tf.setup,
+                entry_tf=eff_tf.entry,
                 regime_state=regime_res.regime,
                 confidence=win_prob,
                 ai_power_level=self.settings.ai_authority_level,
@@ -277,7 +366,7 @@ class EMTraderEngine:
             await self.db.record_signal(final_signal.model_dump(mode="json"), status="ai_vetoed")
             await self.db.log_event("INFO", "AI_VETO", sup_res.note)
             self.telegram.publish_log("INFO", "AI_VETO", sup_res.note)
-            return {"executed": False, "signal": final_signal, "reason": sup_res.note}
+            return {"executed": False, "symbol": symbol, "signal": final_signal, "reason": sup_res.note}
 
         # Hard Risk Firewall
         open_positions = await self.paper_broker.fetch_open_positions()
@@ -301,7 +390,7 @@ class EMTraderEngine:
             await self.db.record_signal(final_signal.model_dump(mode="json"), status="risk_vetoed")
             await self.db.log_event("RISK_VETO", "FIREWALL", msg)
             self.telegram.publish_log("RISK_VETO", "FIREWALL", msg)
-            return {"executed": False, "signal": final_signal, "reason": msg}
+            return {"executed": False, "symbol": symbol, "signal": final_signal, "reason": msg}
 
         # Execute on Paper / Shadow / Live
         order_res = await self.paper_broker.execute_signal(final_signal)
@@ -317,4 +406,69 @@ class EMTraderEngine:
             new_eq = await self.paper_broker.compute_total_equity("USDT")
             await self.db.record_equity_snapshot("control", equity=new_eq, spot_value=new_eq)
 
-        return {"executed": order_res.ok, "signal": final_signal, "order": order_res}
+        return {"executed": order_res.ok, "symbol": symbol, "signal": final_signal, "order": order_res}
+
+    async def run_active_pairs_cycle(self) -> list[dict[str, Any]]:
+        """Evaluate every user-selected active API pair using its configured timeframes."""
+        if not self.is_trading_active:
+            return [{"executed": False, "reason": "Trading paused (vault locked or kill switch active)."}]
+
+        active_pairs = self.get_active_pairs()
+        if not active_pairs:
+            return [
+                {
+                    "executed": False,
+                    "reason": "No active API pairs configured. Fetch and select pairs from an exchange API in Strategy & MTF first.",
+                }
+            ]
+
+        results: list[dict[str, Any]] = []
+        for pair in active_pairs:
+            tf = self.resolve_pair_timeframes(pair)
+            try:
+                df_entry = await self.fetch_pair_ohlcv(pair, tf.entry, limit=tf.entry_lookback)
+                df_setup = (
+                    df_entry
+                    if tf.setup == tf.entry
+                    else await self.fetch_pair_ohlcv(pair, tf.setup, limit=tf.setup_lookback)
+                )
+                df_regime = (
+                    df_setup
+                    if tf.regime == tf.setup
+                    else (
+                        df_entry
+                        if tf.regime == tf.entry
+                        else await self.fetch_pair_ohlcv(pair, tf.regime, limit=tf.regime_lookback)
+                    )
+                )
+                if df_entry.empty:
+                    results.append(
+                        {
+                            "executed": False,
+                            "symbol": pair.symbol,
+                            "source": pair.source,
+                            "reason": f"Exchange API ({pair.source}) returned no candles for {pair.symbol} ({tf.entry}).",
+                        }
+                    )
+                    continue
+                res = await self.evaluate_and_execute_symbol(
+                    symbol=pair.symbol,
+                    df_entry=df_entry,
+                    df_setup=df_setup if not df_setup.empty else df_entry,
+                    df_regime=df_regime if not df_regime.empty else df_entry,
+                    timeframes=tf,
+                    market_type_override=pair.market_type,
+                )
+                res["source"] = pair.source
+                res["timeframes"] = {"regime": tf.regime, "setup": tf.setup, "entry": tf.entry}
+                results.append(res)
+            except Exception as exc:
+                results.append(
+                    {
+                        "executed": False,
+                        "symbol": pair.symbol,
+                        "source": pair.source,
+                        "reason": f"Failed to fetch/evaluate {pair.symbol} from {pair.source}: {exc}",
+                    }
+                )
+        return results

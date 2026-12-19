@@ -5,16 +5,74 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import re
 from datetime import datetime, timezone
 from enum import IntEnum
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field
 
 from core.paths import get_safety_path, get_settings_path, get_strategy_path
 
 SCHEMA_VERSION = "1.0.0"
+
+_LOCAL_HTTP_HOSTS = {"localhost", "127.0.0.1", "::1"}
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_SAFE_ENV_VAR_RE = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
+
+
+def sanitize_profile_id(raw: str) -> str:
+    """Validate and normalize a profile identifier for safe vault key scoping."""
+    pid = (raw or "").strip()
+    if not pid or not _SAFE_ID_RE.match(pid):
+        raise ValueError(
+            "Profile ID must be 1–64 characters using only letters, digits, '.', '_', or '-'."
+        )
+    return pid
+
+
+def sanitize_secret_token(raw: str | None) -> str:
+    """Strip whitespace, accidental auth prefixes, and control characters from a secret."""
+    if not raw:
+        return ""
+    cleaned = raw.strip()
+    for prefix in ("Bearer ", "bearer ", "Token ", "token "):
+        if cleaned.startswith(prefix):
+            cleaned = cleaned[len(prefix) :].strip()
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise ValueError("API secret contains invalid control characters or newlines.")
+    return cleaned
+
+
+def validate_env_var_name(raw: str) -> str:
+    """Validate an environment variable name (POSIX uppercase convention)."""
+    name = (raw or "").strip()
+    if not name or not _SAFE_ENV_VAR_RE.match(name):
+        raise ValueError(
+            "Environment variable name must match ^[A-Z_][A-Z0-9_]{0,63}$ (e.g. OPENAI_API_KEY)."
+        )
+    return name
+
+
+def validate_provider_base_url(url: str) -> str:
+    """Enforce HTTPS for remote AI endpoints; allow plain HTTP only on loopback hosts."""
+    cleaned = (url or "").strip().rstrip("/")
+    if not cleaned:
+        raise ValueError("Base URL is required.")
+    parsed = urlparse(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise ValueError("Base URL must include a valid host.")
+    if scheme == "https":
+        return cleaned
+    if scheme == "http" and host in _LOCAL_HTTP_HOSTS:
+        return cleaned
+    raise ValueError(
+        "Base URL must use https:// for remote hosts (http:// is only permitted for localhost/127.0.0.1/::1)."
+    )
 
 
 class AIAuthorityLevel(IntEnum):
@@ -188,7 +246,7 @@ class HardSafetyConfig(BaseModel):
 
 
 class AIProviderProfile(BaseModel):
-    """Named LLM model profile (secrets live in SecretVault under secret_key)."""
+    """Named LLM model profile (secrets live in SecretVault under secret_key or an env var)."""
 
     profile_id: str
     name: str
@@ -200,6 +258,24 @@ class AIProviderProfile(BaseModel):
     strict_json_schema: bool = True
     timeout_seconds: float = Field(default=30.0, ge=3.0, le=180.0)
     secret_key: str = ""  # vault key name, never raw token
+    secret_source: Literal["vault", "env"] = "vault"
+    secret_env_var: str = ""  # optional env var name when secret_source == "env"
+    secret_updated_at: str = ""  # ISO UTC timestamp of last secret rotation
+    model_info: dict[str, Any] = Field(default_factory=dict)  # cached API metadata
+
+
+class TradingPairSelection(BaseModel):
+    """User-selected trading pair discovered from an exchange API with optional TF overrides."""
+
+    symbol: str
+    source: str = "nobitex"  # "nobitex" or "ccxt:<account_id>"
+    market_type: Literal["spot", "futures_perp", "margin"] = "spot"
+    enabled: bool = True
+    regime_tf: str = ""  # blank inherits LocalSettings.active_timeframes.regime
+    setup_tf: str = ""  # blank inherits LocalSettings.active_timeframes.setup
+    entry_tf: str = ""  # blank inherits LocalSettings.active_timeframes.entry
+    asset_class: str = ""
+    from_api: bool = True
 
 
 class NobitexAccountConfig(BaseModel):
@@ -267,6 +343,9 @@ class LocalSettings(BaseModel):
     nobitex: NobitexAccountConfig = Field(default_factory=NobitexAccountConfig)
     ccxt_accounts: dict[str, CCXTAccountConfig] = Field(default_factory=dict)
     telegram: TelegramHubConfig = Field(default_factory=TelegramHubConfig)
+    active_pairs: list[TradingPairSelection] = Field(default_factory=list)
+    active_timeframes: TimeframeConfig = Field(default_factory=TimeframeConfig)
+    use_only_configured_pairs: bool = True
     paper_initial_usdt: float = Field(default=10_000.0, ge=10.0)
     paper_initial_irt: float = Field(default=500_000_000.0, ge=0.0)
     dark_mode: bool = True

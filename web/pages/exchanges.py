@@ -79,10 +79,22 @@ def register_pages() -> None:
                     except Exception as exc:
                         market_out.set_text(f"Error loading margin markets: {exc}")
 
-                with ui.row().classes("gap-3"):
+                async def _browse_api_pairs() -> None:
+                    try:
+                        pairs, tfs = await engine.fetch_exchange_pairs("nobitex")
+                        preview = ", ".join(item.symbol for item in pairs[:25])
+                        market_out.set_text(
+                            f"Nobitex API Pairs ({len(pairs)} live, showing 25): {preview or 'None'} | Timeframes: {', '.join(tfs)}"
+                        )
+                    except Exception as exc:
+                        market_out.set_text(f"Error loading Nobitex API pairs: {exc}")
+
+                with ui.row().classes("gap-3 flex-wrap"):
                     ui.button("Save Nobitex Settings", icon="save", on_click=_save_nobitex).props("color=primary")
                     ui.button("Test Connection", icon="wifi_tethering", on_click=_test_nobitex).props("color=teal")
+                    ui.button("Browse API Pairs", icon="cloud_download", on_click=_browse_api_pairs).props("flat")
                     ui.button("Browse Margin Markets", icon="list", on_click=_browse_margin).props("flat")
+                    ui.button("Configure Active Pairs & Timeframes", icon="tune", on_click=lambda: ui.navigate.to("/strategy")).props("color=sky flat")
 
             # CCXT Exchanges Card
             with ui.card().classes("w-full p-5 gap-3"):

@@ -2,28 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
-
-import numpy as np
-import pandas as pd
 from nicegui import ui
 
 from web.app import render_shell, require_unlocked_or_redirect
-
-
-def _make_sample_ohlcv(bars: int = 80, start_price: float = 95_000.0) -> pd.DataFrame:
-    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
-    times = [now - timedelta(minutes=15 * (bars - i)) for i in range(bars)]
-    rng = np.random.default_rng(int(now.timestamp()) % 10_000)
-    rets = rng.normal(0.0012, 0.004, size=bars)
-    closes = start_price * np.exp(np.cumsum(rets))
-    opens = np.concatenate([[start_price], closes[:-1]])
-    highs = np.maximum(opens, closes) * (1.0 + np.abs(rng.normal(0.001, 0.001, size=bars)))
-    lows = np.minimum(opens, closes) * (1.0 - np.abs(rng.normal(0.001, 0.001, size=bars)))
-    vols = rng.uniform(5.0, 50.0, size=bars)
-    return pd.DataFrame(
-        {"open_time": times, "open": opens, "high": highs, "low": lows, "close": closes, "volume": vols}
-    )
 
 
 def register_pages() -> None:
@@ -38,6 +19,8 @@ def register_pages() -> None:
         signals = await engine.db.fetch_signals(limit=15)
         equity_pts = await engine.db.fetch_equity_curve("control", limit=60)
         total_eq = await engine.paper_broker.compute_total_equity("USDT")
+        active_pairs = engine.get_active_pairs()
+        tf = engine.settings.active_timeframes
 
         with ui.column().classes("w-full p-6 gap-4"):
             # Top KPI row
@@ -49,6 +32,11 @@ def register_pages() -> None:
                     ui.label("Open Positions").classes("text-xs text-slate-400")
                     ui.label(str(len(positions))).classes("text-2xl font-bold")
                 with ui.card().classes("flex-1 min-w-[200px] p-4"):
+                    ui.label("Active API Pairs").classes("text-xs text-slate-400")
+                    ui.label(f"{len(active_pairs)} ({tf.regime}/{tf.setup}/{tf.entry})").classes(
+                        f"text-xl font-bold {'text-sky-400' if active_pairs else 'text-amber-400'}"
+                    )
+                with ui.card().classes("flex-1 min-w-[200px] p-4"):
                     ui.label("Execution Mode").classes("text-xs text-slate-400")
                     ui.label(engine.settings.execution_mode.upper()).classes("text-2xl font-bold text-sky-400")
                 with ui.card().classes("flex-1 min-w-[200px] p-4"):
@@ -59,7 +47,7 @@ def register_pages() -> None:
                     )
 
             # Action bar
-            with ui.row().classes("w-full items-center gap-3"):
+            with ui.row().classes("w-full items-center gap-3 flex-wrap"):
                 mode_sel = ui.select(
                     ["paper", "shadow", "live"],
                     value=engine.settings.execution_mode,
@@ -74,15 +62,53 @@ def register_pages() -> None:
 
                 ui.button("Apply Mode", on_click=_save_mode).props("color=primary dense")
 
-                async def _run_demo_cycle() -> None:
-                    df = _make_sample_ohlcv()
-                    res = await engine.evaluate_and_execute_symbol("BTC/USDT", df)
-                    sig = res.get("signal")
-                    msg = f"Cycle done: {sig.action.value if sig else 'N/A'} ({res.get('reason', 'OK')})"
-                    ui.notify(msg, type="positive" if res.get("executed") else "info")
+                async def _run_active_cycle() -> None:
+                    results = await engine.run_active_pairs_cycle()
+                    if not results:
+                        ui.notify("No active API pairs evaluated.", type="warning")
+                        return
+                    executed_cnt = sum(1 for r in results if r.get("executed"))
+                    summary_parts = []
+                    for r in results[:5]:
+                        sym = r.get("symbol") or "Engine"
+                        sig = r.get("signal")
+                        act = sig.action.value if sig else r.get("reason", "N/A")
+                        summary_parts.append(f"{sym}: {act}")
+                    msg = f"Evaluated {len(results)} pair(s) ({executed_cnt} executed) — " + " | ".join(summary_parts)
+                    ui.notify(msg, type="positive" if executed_cnt else "info")
                     ui.navigate.to("/")
 
-                ui.button("Run Paper Quant Cycle (BTC/USDT)", icon="play_arrow", on_click=_run_demo_cycle).props("color=teal dense")
+                if active_pairs:
+                    ui.button(
+                        f"Run Quant Cycle ({len(active_pairs)} API Pair{'s' if len(active_pairs) != 1 else ''})",
+                        icon="play_arrow",
+                        on_click=_run_active_cycle,
+                    ).props("color=teal dense")
+                else:
+                    ui.button(
+                        "Select API Pairs & Timeframes",
+                        icon="tune",
+                        on_click=lambda: ui.navigate.to("/strategy"),
+                    ).props("color=amber dense")
+
+            # Active API Pairs strip
+            with ui.card().classes("w-full p-4"):
+                with ui.row().classes("w-full items-center justify-between"):
+                    ui.label("Active API Pairs & Timeframes").classes("text-base font-semibold")
+                    ui.button("Manage Pairs & Timeframes", icon="edit", on_click=lambda: ui.navigate.to("/strategy")).props("flat dense")
+                if not active_pairs:
+                    ui.label(
+                        "No API pairs selected. EMTrader does not trade hardcoded default pairs — "
+                        "go to Strategy & MTF to fetch pairs from Nobitex or a CCXT exchange API."
+                    ).classes("text-sm text-amber-400")
+                else:
+                    with ui.row().classes("w-full gap-2 flex-wrap"):
+                        for p in active_pairs:
+                            ptf = engine.resolve_pair_timeframes(p)
+                            ui.badge(
+                                f"{p.symbol} ({p.source} | {p.market_type} | {ptf.regime}/{ptf.setup}/{ptf.entry})",
+                                color="teal",
+                            ).classes("px-2 py-1 text-xs")
 
             # Equity Curve Chart
             with ui.card().classes("w-full p-4"):

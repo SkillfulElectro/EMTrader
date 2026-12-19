@@ -1,12 +1,25 @@
-"""Tests for PyInstaller-safe entrypoint and automatic port fallback."""
+"""Tests for PyInstaller-safe entrypoint, single-instance lock, and orphan-process guards."""
 
 from __future__ import annotations
 
 import ast
+import multiprocessing
 import socket
+import threading
+import time
 from pathlib import Path
 
 import main as entrypoint
+from core.process_guard import (
+    ParentWatchdog,
+    SingleInstanceLock,
+    cleanup_child_processes,
+)
+from web.app import disable_unused_nicegui_process_pool
+
+
+def _sleep_forever() -> None:
+    time.sleep(60)
 
 
 def test_find_available_port_returns_preferred_when_free() -> None:
@@ -42,4 +55,65 @@ def test_entrypoint_calls_freeze_support_and_defers_heavy_imports() -> None:
 
     assert "web.app" not in top_level_imports
     assert "uvicorn" not in top_level_imports
+    assert "core.process_guard" not in top_level_imports
     assert "multiprocessing.freeze_support()" in src
+    assert 'multiprocessing.current_process().name == "MainProcess"' in src
+
+
+def test_single_instance_lock_blocks_duplicate_and_releases(tmp_path: Path) -> None:
+    lock1 = SingleInstanceLock(tmp_path)
+    lock2 = SingleInstanceLock(tmp_path)
+
+    assert lock1.acquire() is True
+    lock1.write_instance_info("127.0.0.1", 8000, "http://127.0.0.1:8000")
+
+    try:
+        assert lock2.acquire() is False
+        info = lock2.read_running_instance()
+        assert info is not None
+        assert info["url"] == "http://127.0.0.1:8000"
+        assert info["port"] == 8000
+    finally:
+        lock1.release()
+
+    assert not lock1.info_path.exists()
+    assert lock2.acquire() is True
+    lock2.release()
+
+
+def test_disable_unused_nicegui_process_pool_prevents_eager_pool_spawn(monkeypatch) -> None:
+    from nicegui import run as nicegui_run
+
+    monkeypatch.delenv("EMTRADER_ENABLE_PROCESS_POOL", raising=False)
+    nicegui_run.process_pool = None
+    disable_unused_nicegui_process_pool()
+
+    nicegui_run.setup()
+    assert nicegui_run.process_pool is None
+
+
+def test_parent_watchdog_triggers_callback_when_parent_gone(monkeypatch) -> None:
+    triggered = threading.Event()
+    monkeypatch.setattr("core.process_guard.is_parent_alive", lambda _ppid: False)
+
+    watchdog = ParentWatchdog(
+        initial_ppid=999999,
+        on_parent_exit=triggered.set,
+        poll_interval=0.05,
+        allow_hard_exit=False,
+    )
+    watchdog.start()
+    try:
+        assert triggered.wait(timeout=1.0)
+    finally:
+        watchdog.stop()
+
+
+def test_cleanup_child_processes_terminates_active_children() -> None:
+    ctx = multiprocessing.get_context("spawn")
+    proc = ctx.Process(target=_sleep_forever, daemon=True)
+    proc.start()
+    assert proc.is_alive()
+
+    cleanup_child_processes(timeout=2.0)
+    assert not proc.is_alive()

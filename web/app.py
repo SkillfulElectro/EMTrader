@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from contextlib import asynccontextmanager
 from typing import Callable
 
@@ -10,8 +11,41 @@ from nicegui import ui
 
 from core.config_schema import AI_LEVEL_META
 from core.engine import EMTraderEngine
+from core.process_guard import cleanup_child_processes
 
 _engine: EMTraderEngine | None = None
+
+
+def disable_unused_nicegui_process_pool() -> None:
+    """Prevent NiceGUI from eagerly spawning an unused ProcessPoolExecutor / resource_tracker.
+
+    EMTrader does not use ``nicegui.run.cpu_bound()``. Disabling NiceGUI's eager
+    ``run.setup()`` avoids spawning extra PyInstaller child processes (and
+    ``multiprocessing.resource_tracker``) that can linger after shutdown.
+    Set ``EMTRADER_ENABLE_PROCESS_POOL=1`` to opt back into NiceGUI's process pool.
+    """
+    if os.environ.get("EMTRADER_ENABLE_PROCESS_POOL") == "1":
+        return
+
+    try:
+        from nicegui import run as nicegui_run
+    except Exception:
+        return
+
+    if not getattr(nicegui_run, "_emtrader_pool_disabled", False):
+        def _noop_setup() -> None:
+            return None
+
+        nicegui_run.setup = _noop_setup
+        nicegui_run._emtrader_pool_disabled = True  # type: ignore[attr-defined]
+
+    pool = getattr(nicegui_run, "process_pool", None)
+    if pool is not None:
+        try:
+            pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+        nicegui_run.process_pool = None
 
 
 def get_engine() -> EMTraderEngine:
@@ -115,6 +149,8 @@ def create_app(engine: EMTraderEngine | None = None) -> FastAPI:
     if engine is not None:
         set_engine(engine)
 
+    disable_unused_nicegui_process_pool()
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         eng = get_engine()
@@ -122,7 +158,10 @@ def create_app(engine: EMTraderEngine | None = None) -> FastAPI:
         try:
             yield
         finally:
-            await eng.shutdown()
+            try:
+                await eng.shutdown()
+            finally:
+                cleanup_child_processes()
 
     app = FastAPI(title="EMTrader", version="1.0.0", lifespan=lifespan)
 
